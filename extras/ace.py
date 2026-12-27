@@ -695,29 +695,45 @@ class ValgAce:
     def _process_messages(self):
         incomplete_message_count = 0
         max_incomplete_messages_before_reset = 10
-        while self.read_buffer:
-            end_idx = self.read_buffer.find(b'\xfe')
-            if end_idx == -1:
+        while True:
+            # Resynchronise on the frame header, not on 0xFE. The payload is
+            # ASCII JSON, so 0xFE can only appear in the CRC -- scanning for it
+            # first truncates frames whose CRC contains 0xFE.
+            start_idx = self.read_buffer.find(b'\xff\xaa')
+            if start_idx == -1:
+                # Keep the last byte: a header may be split across two reads.
+                if len(self.read_buffer) > 1:
+                    self.read_buffer = self.read_buffer[-1:]
                 break
-            msg = self.read_buffer[:end_idx+1]
-            self.read_buffer = self.read_buffer[end_idx+1:]
-            if len(msg) < 7 or msg[0:2] != bytes([0xFF, 0xAA]):
-                continue
-            payload_len = struct.unpack('<H', msg[2:4])[0]
+            if start_idx > 0:
+                self.read_buffer = self.read_buffer[start_idx:]
+            if len(self.read_buffer) < 7:
+                break
+            payload_len = struct.unpack('<H', self.read_buffer[2:4])[0]
             expected_length = 4 + payload_len + 3
-            if len(msg) < expected_length:
-                self.logger.info(f"Incomplete message received (expected {expected_length}, got {len(msg)})")
+            if len(self.read_buffer) < expected_length:
                 incomplete_message_count += 1
                 if incomplete_message_count > max_incomplete_messages_before_reset:
                     self.logger.info("Too many incomplete messages, resetting connection")
                     self._reset_connection()
                     incomplete_message_count = 0
+                    break
+                self.logger.info(
+                    f"Incomplete message received (expected {expected_length}, "
+                    f"got {len(self.read_buffer)})")
+                break
+            msg = self.read_buffer[:expected_length]
+            self.read_buffer = self.read_buffer[expected_length:]
+            if msg[-1] != 0xfe:
+                self.logger.debug("Frame terminator missing, resyncing")
+                incomplete_message_count += 1
                 continue
             incomplete_message_count = 0
             payload = msg[4:4+payload_len]
             crc = struct.unpack('<H', msg[4+payload_len:4+payload_len+2])[0]
             if crc != self._calc_crc(payload):
-                return
+                self.logger.info("CRC mismatch, dropping frame")
+                continue
             try:
                 response = json.loads(payload.decode('utf-8'))
                 self._handle_response(response)
